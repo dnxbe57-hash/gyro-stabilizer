@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#101820">
+<title>Gyro Stabilizer</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0;padding:18px;background:#101820;color:#edf5f8;font:16px system-ui,sans-serif}
+main{max-width:560px;margin:auto}.muted{color:#a6b7c0;font-size:13px;line-height:1.5}
+.panel{background:#192a35;border:1px solid #354b57;border-radius:17px;padding:15px;margin:14px 0}
+.top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.badge{font-size:12px;padding:6px 10px;border-radius:20px;background:#253d49;color:#a8eaff}
+#stage{height:310px;display:grid;place-items:center;overflow:hidden;perspective:850px;background:#0c171e;border-radius:12px;margin-top:12px}
+#world{width:190px;height:130px;display:grid;place-items:center;transform-style:preserve-3d;will-change:transform}
+#rect{width:190px;height:130px;border:3px solid #49d7ff;border-radius:9px;display:grid;place-items:center;color:#49d7ff;letter-spacing:2px;font-size:13px;background:#102633aa;box-shadow:0 0 18px #49d7ff44;backface-visibility:hidden}
+.readings{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:12px}
+.reading{background:#10202a;border-radius:11px;padding:10px;text-align:center;min-width:0}
+.reading span{font-size:11px;color:#a6b7c0}.reading b{display:block;font-size:18px;margin-top:3px}
+button{border:0;border-radius:12px;padding:13px 15px;font-size:14px;font-weight:600;margin:8px 6px 0 0;min-height:46px}
+#start{background:#1688ad;color:white}#cal{background:#30434e;color:#edf5f8}
+.note{padding:11px;border-radius:11px;background:#142630;color:#b8cbd4;font-size:12px;line-height:1.5}
+</style>
+</head>
+<body>
+<main>
+<h2>Gyro Stabilizer</h2>
+<p class="muted">Реальная ориентация телефона через датчики Android, передаваемая Chrome. При наклоне устройства прямоугольник компенсирует поворот в обратную сторону.</p>
+<section class="panel">
+<div class="top"><b>Стабилизируемый объект</b><span id="status" class="badge">Ожидание запуска</span></div>
+<div id="stage"><div id="world"><div id="rect">STABILIZED</div></div></div>
+<div class="readings">
+<div class="reading"><span>Alpha · азимут</span><b id="a">—</b></div>
+<div class="reading"><span>Beta · наклон</span><b id="b">—</b></div>
+<div class="reading"><span>Gamma · крен</span><b id="g">—</b></div>
+</div>
+<button id="start">Запустить датчики</button><button id="cal">Калибровать</button>
+<p id="message" class="muted" aria-live="polite">Открой сайт по адресу HTTPS. Нажми «Запустить датчики». Если Chrome покажет запрос разрешения — разреши доступ.</p>
+</section>
+<div class="note">Это программная демонстрация стабилизации по данным ориентации (сенсоры телефона), а не оптическая стабилизация камеры OIS. Датчик обычно объединяет данные гироскопа и акселерометра. Для работы нужен HTTPS и поддержка DeviceOrientation в браузере.</div>
+</main>
+<script>
+(()=>{
+ const $=id=>document.getElementById(id);
+ const world=$('world'),status=$('status'),message=$('message');
+ let active=false,base=null,last=null,raf=0,timeoutId=0;
+
+ const rad=d=>d*Math.PI/180;
+ const deg=r=>r*180/Math.PI;
+ const wrap=d=>((d+180)%360+360)%360-180;
+
+ // Convert DeviceOrientation Euler angles to a quaternion using the
+ // device-orientation convention, then apply its inverse to the target.
+ function quatFromDevice(alpha,beta,gamma,screenAngle){
+   const _x=rad(beta),_y=rad(alpha),_z=-rad(gamma);
+   const c1=Math.cos(_x/2),c2=Math.cos(_y/2),c3=Math.cos(_z/2);
+   const s1=Math.sin(_x/2),s2=Math.sin(_y/2),s3=Math.sin(_z/2);
+   let x=s1*c2*c3-c1*s2*s3;
+   let y=c1*s2*c3+s1*c2*s3;
+   let z=c1*c2*s3-s1*s2*c3;
+   let w=c1*c2*c3+s1*s2*s3;
+   // Correct for the current screen orientation.
+   const h=rad(-screenAngle/2), sh=Math.sin(h), ch=Math.cos(h);
+   const nx=x*ch-y*sh, ny=x*sh+y*ch;
+   x=nx;y=ny;
+   // Inverse quaternion (conjugate).
+   return [-x,-y,-z,w];
+ }
+ function matrixFromQuat(q){
+   const [x,y,z,w]=q;
+   const x2=x+x,y2=y+y,z2=z+z;
+   const xx=x*x2,xy=x*y2,xz=x*z2;
+   const yy=y*y2,yz=y*z2,zz=z*z2;
+   const wx=w*x2,wy=w*y2,wz=w*z2;
+   return [
+    1-(yy+zz), xy+wz, xz-wy, 0,
+    xy-wz, 1-(xx+zz), yz+wx, 0,
+    xz+wy, yz-wx, 1-(xx+yy), 0,
+    0,0,0,1
+   ];
+ }
+ function onOrientation(e){
+   if(e.alpha===null||e.beta===null||e.gamma===null)return;
+   last={a:e.alpha,b:e.beta,g:e.gamma};
+   if(!base)base={...last};
+   if(!raf)raf=requestAnimationFrame(draw);
+ }
+ function draw(){
+   raf=0;if(!active||!last||!base)return;
+   const a=wrap(last.a-base.a),b=wrap(last.b-base.b),g=wrap(last.g-base.g);
+   $('a').textContent=last.a.toFixed(1)+'°';
+   $('b').textContent=last.b.toFixed(1)+'°';
+   $('g').textContent=last.g.toFixed(1)+'°';
+   // Use relative orientation from the calibration pose.
+   const qNow=quatFromDevice(last.a,last.b,last.g,screen.orientation?.angle||0);
+   const qBase=quatFromDevice(base.a,base.b,base.g,screen.orientation?.angle||0);
+   // qRelative = inverse(base) * current; then invert it for stabilization.
+   const mul=(p,q)=>[
+     p[3]*q[0]+p[0]*q[3]+p[1]*q[2]-p[2]*q[1],
+     p[3]*q[1]-p[0]*q[2]+p[1]*q[3]+p[2]*q[0],
+     p[3]*q[2]+p[0]*q[1]-p[1]*q[0]+p[2]*q[3],
+     p[3]*q[3]-p[0]*q[0]-p[1]*q[1]-p[2]*q[2]
+   ];
+   const invBase=[-qBase[0],-qBase[1],-qBase[2],qBase[3]];
+   const rel=mul(invBase,qNow);
+   const inverse=[-rel[0],-rel[1],-rel[2],rel[3]];
+   const m=matrixFromQuat(inverse);
+   world.style.transform='matrix3d('+m.join(',')+')';
+   status.textContent='Датчик активен';
+ }
+ function stop(){
+   active=false;window.removeEventListener('deviceorientation',onOrientation);
+   clearTimeout(timeoutId);status.textContent='Остановлено';$('start').textContent='Запустить датчики';
+ }
+ $('start').addEventListener('click',async()=>{
+   if(active){stop();return}
+   if(!window.isSecureContext){
+     message.textContent='Нет HTTPS: открой опубликованный адрес, начинающийся с https:// . Локальный file:// не подойдёт.';
+     return;
+   }
+   if(!('DeviceOrientationEvent' in window)){
+     message.textContent='Этот браузер не поддерживает DeviceOrientationEvent. Обнови Chrome.';
+     return;
+   }
+   try{
+     if(typeof DeviceOrientationEvent.requestPermission==='function'){
+       const result=await DeviceOrientationEvent.requestPermission();
+       if(result!=='granted')throw new Error('Разрешение на датчики не выдано. Проверь разрешения сайта в Chrome.');
+     }
+     active=true;base=null;last=null;
+     status.textContent='Ищем датчик…';$('start').textContent='Остановить';
+     window.addEventListener('deviceorientation',onOrientation);
+     message.textContent='Поворачивай телефон в разные стороны. Нажми «Калибровать», чтобы принять текущее положение за исходное.';
+     timeoutId=setTimeout(()=>{
+       if(active&&!last){
+         status.textContent='Нет данных';
+         message.textContent='События ориентации не приходят. Проверь, что датчики движения включены в настройках телефона, затем перезагрузи страницу.';
+       }
+     },5000);
+   }catch(err){message.textContent=err.message||'Не удалось запустить датчики.'}
+ });
+ $('cal').addEventListener('click',()=>{
+   if(last){base={...last};world.style.transform='matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)';message.textContent='Калибровка выполнена. Текущее положение принято за нулевое.'}
+   else message.textContent='Сначала запусти датчики и дождись показаний.';
+ });
+})();
+</script>
+</body>
+</html>
